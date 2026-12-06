@@ -115,6 +115,13 @@ func WithDegradedMode() Option {
 type CFSecrets struct {
 	mu sync.RWMutex
 
+	// reloadMu serializes provider rebuilds. A rebuild opens and pings every
+	// provider over the network, which is slow, so it must not run under mu:
+	// Get, Health and Metrics take mu and would stall behind it. reloadMu is
+	// never taken by a reader; mu is held only to snapshot inputs and to swap
+	// the driver map.
+	reloadMu sync.Mutex
+
 	configSource string
 	configPath   string
 	srcEnvPrefix string
@@ -247,40 +254,61 @@ func (c *CFSecrets) loadConfig() (SecretsConfig, error) {
 	return loaded, nil
 }
 
+// rebuildDriversLocked builds, pings and installs the drivers for c.cfg. Init
+// uses it while it holds c.mu for the whole startup; a reload must not (see
+// OnConfigReload).
 func (c *CFSecrets) rebuildDriversLocked(ctx context.Context) error {
-	next := make(map[string]driver, len(c.cfg.Providers))
-	var pingErrs []string
-	for name, p := range c.cfg.Providers {
-		d, err := buildDriver(ctx, p, c.logger)
+	next, unhealthy, err := c.buildDrivers(ctx, c.logger, c.cfg, c.degradedMode, c.healthWhenDegraded)
+	if err != nil {
+		return err
+	}
+	old := c.installDriversLocked(next, unhealthy)
+	closeDrivers(old)
+	return nil
+}
+
+// buildDrivers opens and pings every provider in cfg. It touches no shared
+// state except counters, so it needs no lock and may take as long as the
+// providers take. The caller owns the returned drivers.
+func (c *CFSecrets) buildDrivers(ctx context.Context, log *slog.Logger, cfg SecretsConfig, degraded bool, healthWhenDegraded string) (map[string]driver, bool, error) {
+	next := make(map[string]driver, len(cfg.Providers))
+	unhealthy := false
+	for name, p := range cfg.Providers {
+		d, err := buildDriver(ctx, p, log)
 		if err != nil {
 			closeDrivers(next)
-			return fmt.Errorf("cf_secrets: provider %q: %w", name, err)
+			return nil, false, fmt.Errorf("cf_secrets: provider %q: %w", name, err)
 		}
 		pingCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutOrDefault(p.TimeoutSec)*float64(time.Second)))
 		err = d.ping(pingCtx)
 		cancel()
 		if err != nil {
 			c.pingFailures.Add(1)
-			pingErrs = append(pingErrs, name+": "+err.Error())
-			if !c.degradedMode {
-				d.close()
+			unhealthy = true
+			if !degraded {
+				_ = d.close()
 				closeDrivers(next)
-				return fmt.Errorf("cf_secrets: provider %q ping: %w", name, err)
+				return nil, false, fmt.Errorf("cf_secrets: provider %q ping: %w", name, err)
 			}
 			c.degradedUses.Add(1)
-			c.logger.Error("cf_secrets: DegradedMode — provider ping failed; Init continues",
+			log.Error("cf_secrets: DegradedMode — provider ping failed; Init continues",
 				"provider", name, "kind", d.kind(), "err", err,
-				"health_when_degraded", c.healthWhenDegraded,
+				"health_when_degraded", healthWhenDegraded,
 			)
 		}
 		next[name] = d
 	}
+	return next, unhealthy, nil
+}
+
+// installDriversLocked swaps in next and returns the previous drivers. The
+// caller closes them, outside c.mu where it can. Callers must hold c.mu.
+func (c *CFSecrets) installDriversLocked(next map[string]driver, unhealthy bool) map[string]driver {
 	old := c.drivers
 	c.drivers = next
-	closeDrivers(old)
-	c.unhealthy.Store(len(pingErrs) > 0)
+	c.unhealthy.Store(unhealthy)
 	c.screamInsecureLocked()
-	return nil
+	return old
 }
 
 func (c *CFSecrets) screamInsecureLocked() {
@@ -395,27 +423,51 @@ func (c *CFSecrets) OnConfigReload(source string, cfg any) {
 		c.logger.Error("cf_secrets: config reload rejected", "err", err)
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.ready.Load() {
+	c.reloadMu.Lock()
+	defer c.reloadMu.Unlock()
+
+	// Snapshot what the build needs, then release mu: opening and pinging the
+	// providers is network I/O and Get() must keep serving from the current
+	// drivers meanwhile.
+	c.mu.RLock()
+	ready := c.ready.Load()
+	degraded, healthWhenDegraded := c.degradedMode, c.healthWhenDegraded
+	log := c.logger
+	c.mu.RUnlock()
+	if !ready {
 		return
 	}
-	prev := c.cfg
-	c.cfg = *typed
 	if typed.DegradedMode != nil {
-		c.degradedMode = *typed.DegradedMode
+		degraded = *typed.DegradedMode
 	}
 	if typed.HealthWhenDegraded != "" {
-		c.healthWhenDegraded = typed.HealthWhenDegraded
+		healthWhenDegraded = typed.HealthWhenDegraded
 	}
+	next := *typed
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := c.rebuildDriversLocked(ctx); err != nil {
-		c.cfg = prev
-		c.logger.Error("cf_secrets: config reload failed; keeping previous providers", "err", err)
+	drivers, unhealthy, err := c.buildDrivers(ctx, log, next, degraded, healthWhenDegraded)
+	cancel()
+	if err != nil {
+		// Nothing was applied, so the previous config, mode and drivers stay.
+		log.Error("cf_secrets: config reload failed; keeping previous providers", "err", err)
 		return
 	}
-	c.logger.Info("cf_secrets: providers rebuilt after config reload", "providers", providerNames(c.drivers))
+
+	c.mu.Lock()
+	if !c.ready.Load() {
+		c.mu.Unlock()
+		closeDrivers(drivers) // shut down while we were building; nothing to swap into
+		return
+	}
+	c.cfg = next
+	c.degradedMode = degraded
+	c.healthWhenDegraded = healthWhenDegraded
+	old := c.installDriversLocked(drivers, unhealthy)
+	names := providerNames(c.drivers)
+	c.mu.Unlock()
+	closeDrivers(old)
+	log.Info("cf_secrets: providers rebuilt after config reload", "providers", names)
 }
 
 // RegisterConfigSources implements cf.ConfigSourceRegistrar.
@@ -449,14 +501,15 @@ func (c *CFSecrets) RegisterConfigSources(conf any) error {
 func (c *CFSecrets) Shutdown(ctx context.Context) error {
 	_ = ctx
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.logsSub != nil {
 		c.logsSub.Unsubscribe()
 		c.logsSub = nil
 	}
 	c.ready.Store(false)
-	closeDrivers(c.drivers)
+	old := c.drivers
 	c.drivers = map[string]driver{}
+	c.mu.Unlock()
+	closeDrivers(old) // outside mu so a slow close never blocks readers
 	return nil
 }
 
@@ -473,7 +526,7 @@ func (c *CFSecrets) Health(ctx context.Context) error {
 		names = append(names, n)
 		drivers = append(drivers, d)
 	}
-	degradedReady := strings.EqualFold(c.healthWhenDegraded, "ready")
+	degradedReady := strings.EqualFold(c.healthWhenDegraded, "ready") && c.degradedMode
 	c.mu.RUnlock()
 
 	var failed []string
@@ -488,7 +541,7 @@ func (c *CFSecrets) Health(ctx context.Context) error {
 	}
 	c.unhealthy.Store(true)
 	c.pingFailures.Add(int64(len(failed)))
-	if degradedReady && c.degradedMode {
+	if degradedReady {
 		return nil
 	}
 	return fmt.Errorf("cf_secrets: unhealthy providers: %s", strings.Join(failed, "; "))
@@ -501,6 +554,7 @@ func (c *CFSecrets) Metrics() []cf_observability.Metric {
 	}
 	c.mu.RLock()
 	n := len(c.drivers)
+	degradedMode := c.degradedMode
 	labels := map[string]string{"component": c.Name()}
 	c.mu.RUnlock()
 	unhealthy := 0.0
@@ -508,7 +562,7 @@ func (c *CFSecrets) Metrics() []cf_observability.Metric {
 		unhealthy = 1
 	}
 	degraded := 0.0
-	if c.degradedMode {
+	if degradedMode {
 		degraded = 1
 	}
 	return []cf_observability.Metric{
