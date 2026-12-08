@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,7 +82,7 @@ func TestVaultDriverKV(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"initialized":true}`))
 	})
-	mux.HandleFunc("/v1/secret/data/caerus-framework/release-train-gh-app", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v1/secret/data/app/webhook", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Vault-Token") != "s.test" {
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -110,15 +111,15 @@ func TestVaultDriverKV(t *testing.T) {
 	if err := d.ping(ctx); err != nil {
 		t.Fatal(err)
 	}
-	got, err := d.get(ctx, Ref{Path: "caerus-framework/release-train-gh-app", Key: "webhook-secret"})
+	got, err := d.get(ctx, Ref{Path: "app/webhook", Key: "webhook-secret"})
 	if err != nil || string(got) != "hexsecret" {
 		t.Fatalf("got %q err %v", got, err)
 	}
 }
 
 func TestSanitizeKVSecretPath(t *testing.T) {
-	ok, err := sanitizeKVSecretPath("caerus-framework/release-train-gh-app")
-	if err != nil || ok != "caerus-framework/release-train-gh-app" {
+	ok, err := sanitizeKVSecretPath("app/webhook")
+	if err != nil || ok != "app/webhook" {
 		t.Fatalf("got %q err %v", ok, err)
 	}
 	for _, raw := range []string{
@@ -127,7 +128,7 @@ func TestSanitizeKVSecretPath(t *testing.T) {
 		"foo/./bar",
 		"foo//bar",
 		`foo\bar`,
-		"data/caerus-framework/release-train-gh-app",
+		"data/app/webhook",
 		"data",
 		"",
 	} {
@@ -141,6 +142,93 @@ func TestSanitizeKVSecretPath(t *testing.T) {
 	}
 	if u != "https://vault.example:8200/v1/secret/data/app/db" {
 		t.Fatalf("url = %q", u)
+	}
+}
+
+// fuzzSecretPathSeeds is the table test's reject list plus one accept.
+var fuzzSecretPathSeeds = []string{
+	"app/db",
+	"../sys/raw",
+	"foo/../bar",
+	"foo/./bar",
+	"foo//bar",
+	`foo\bar`,
+	"data/app/db",
+	"data",
+	"",
+}
+
+func FuzzSanitizeKVSecretPath(f *testing.F) {
+	for _, s := range fuzzSecretPathSeeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		p, err := sanitizeKVSecretPath(raw)
+		if err != nil {
+			return
+		}
+		if p == "" || p == "data" || strings.HasPrefix(p, "data/") {
+			t.Fatalf("accepted %q as %q: starts with data/ or is empty", raw, p)
+		}
+		if strings.Contains(p, `\`) {
+			t.Fatalf("accepted %q as %q: backslash", raw, p)
+		}
+		for _, seg := range strings.Split(p, "/") {
+			if seg == "" || seg == "." || seg == ".." {
+				t.Fatalf("accepted %q as %q: bad segment %q", raw, p, seg)
+			}
+		}
+	})
+}
+
+func FuzzKVReadURL(f *testing.F) {
+	for _, s := range fuzzSecretPathSeeds {
+		f.Add(s)
+	}
+	const prefix = "/v1/secret/data/"
+	f.Fuzz(func(t *testing.T, raw string) {
+		u, err := kvReadURL("https://vault.example:8200", "secret", raw, "")
+		if err != nil {
+			if u != "" {
+				t.Fatalf("error with non-empty url %q for %q", u, raw)
+			}
+			return
+		}
+		parsed, err := url.Parse(u)
+		if err != nil {
+			t.Fatalf("unparseable url %q for %q: %v", u, raw, err)
+		}
+		if parsed.Host != "vault.example:8200" {
+			t.Fatalf("host changed: %q for %q", parsed.Host, raw)
+		}
+		// The decoded path must be exactly the sanitized text: no segment
+		// is dropped, decoded, or added.
+		clean, err := sanitizeKVSecretPath(raw)
+		if err != nil {
+			t.Fatalf("kvReadURL accepted %q but sanitize rejects it: %v", raw, err)
+		}
+		if want := prefix + clean; parsed.Path != want {
+			t.Fatalf("path = %q, want %q (raw %q)", parsed.Path, want, raw)
+		}
+	})
+}
+
+// Found by FuzzKVReadURL: escape-like text in a secret name was decoded by
+// url.JoinPath. "%0X" dropped the segment; "%2F" and "%2e%2e" changed it.
+func TestKVReadURLKeepsPercentLiteral(t *testing.T) {
+	for raw, want := range map[string]string{
+		"000%0X":         "https://vault.example:8200/v1/secret/data/000%250X",
+		"a%2Fb":          "https://vault.example:8200/v1/secret/data/a%252Fb",
+		"%2e%2e/sys/raw": "https://vault.example:8200/v1/secret/data/%252e%252e/sys/raw",
+		"a?b#c":          "https://vault.example:8200/v1/secret/data/a%3Fb%23c",
+	} {
+		got, err := kvReadURL("https://vault.example:8200", "secret", raw, "")
+		if err != nil {
+			t.Fatalf("%q: %v", raw, err)
+		}
+		if got != want {
+			t.Fatalf("%q: url = %q, want %q", raw, got, want)
+		}
 	}
 }
 

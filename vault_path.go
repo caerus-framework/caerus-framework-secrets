@@ -38,10 +38,13 @@ func kvReadURL(address, mount, secretPath, version string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("address: %w", err)
 	}
+	// The secret path is literal text, not an escaped path. JoinPath parses
+	// each element as escaped: an invalid escape such as "%0X" drops the
+	// segment, and a valid one such as "%2F" changes what it names. Setting
+	// Path directly makes String() escape every "%" itself.
 	u = u.JoinPath("v1", mount, "data")
-	for _, seg := range strings.Split(clean, "/") {
-		u = u.JoinPath(seg)
-	}
+	u.Path = u.Path + "/" + clean
+	u.RawPath = ""
 	if v := strings.TrimSpace(version); v != "" {
 		if _, err := strconv.Atoi(v); err == nil {
 			q := u.Query()

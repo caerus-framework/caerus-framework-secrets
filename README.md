@@ -88,7 +88,7 @@ func (a *App) Init(ctx context.Context, fw *cf.CaerusFramework) error {
 
 func (a *App) webhookHMAC(ctx context.Context) (string, error) {
 	return a.secrets.GetString(ctx, "openbao", cf_secrets.Ref{
-		Path: "caerus-framework/release-train-gh-app",
+		Path: "app/webhook",
 		Key:  "webhook-secret",
 	})
 }
@@ -123,7 +123,7 @@ File is canonical. Example `config/secrets.json`:
       "kind": "vault",
       "address": "https://vault.example.com:8200",
       "kv_mount": "secret",
-      "k8s_role": "release-train",
+      "k8s_role": "app-role",
       "k8s_mount": "kubernetes"
     },
     "aws": {
